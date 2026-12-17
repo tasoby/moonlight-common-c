@@ -112,6 +112,11 @@ typedef struct _STREAM_CONFIGURATION {
     // in /launch and /resume requests.
     char remoteInputAesKey[16];
     char remoteInputAesIv[16];
+
+    // If true, the client offers clipboard sharing to the host. Clipboard
+    // content is only exchanged if the host supports it too (see
+    // LI_FF_CLIPBOARD and LiSendClipboardData()).
+    bool clipboardSync;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 // Use this function to zero the stream configuration when allocated on the stack or heap
@@ -523,6 +528,15 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// This callback is invoked when the content of the host's clipboard has changed.
+// The format is one of the LI_CLIPBOARD_FORMAT_* values and flags is a combination
+// of LI_CLIPBOARD_FLAG_* values. The data is not null-terminated and is only valid
+// for the duration of the callback. It is only invoked if clipboardSync was set in
+// the stream configuration and the host supports LI_FF_CLIPBOARD.
+#define LI_CLIPBOARD_FORMAT_TEXT 0x01 // UTF-8 encoded text
+#define LI_CLIPBOARD_FLAG_SENSITIVE 0x01 // Content should be kept out of clipboard history
+typedef void(*ConnListenerClipboardData)(uint8_t format, uint8_t flags, const uint8_t* data, uint32_t length);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -536,6 +550,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
+    ConnListenerClipboardData clipboardData;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1061,7 +1076,20 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_CLIPBOARD               0x40000000 // LiSendClipboardData() supported (extension of this fork)
 uint32_t LiGetHostFeatureFlags(void);
+
+// This function sends the content of the client's clipboard to the host, which
+// places it on its own clipboard. The format is one of the LI_CLIPBOARD_FORMAT_*
+// values and flags is a combination of LI_CLIPBOARD_FLAG_* values. The data does
+// not need to be null-terminated. At most LI_CLIPBOARD_MAX_LENGTH bytes can be sent.
+//
+// If the host doesn't support clipboard sharing or clipboardSync was not set in
+// the stream configuration, this will return LI_ERR_UNSUPPORTED.
+//
+// This function must not be called concurrently with LiStopConnection().
+#define LI_CLIPBOARD_MAX_LENGTH 65000
+int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsigned int length);
 
 // This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
 char* LiGeneratePairingPin(void);

@@ -88,6 +88,12 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
             uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
         } dsAdaptiveTrigger;
+        struct {
+            uint8_t format;
+            uint8_t flags;
+            // The content follows this structure in the same allocation
+            uint32_t length;
+        } clipboardData;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -103,6 +109,7 @@ static PLT_THREAD controlReceiveThread;
 static PLT_THREAD asyncCallbackThread;
 static atomic_uint lastSeenFrame;
 static atomic_bool stopping;
+static atomic_bool started;
 static atomic_bool disconnectPending;
 static atomic_bool hdrEnabled;
 static SS_HDR_METADATA hdrMetadata;
@@ -143,6 +150,10 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define PTYPE_SET_MOTION_EVENT      0x5501 // Sunshine protocol extension
 #define PTYPE_SET_RGB_LED           0x5502 // Sunshine protocol extension
 #define PTYPE_DS_ADAPTIVE_TRIGGERS  0x5503 // Sunshine protocol extension
+#define PTYPE_CLIPBOARD_DATA        0x5C00 // Protocol extension of this fork (both directions)
+
+// Format (1 byte), flags (1 byte) and 2 reserved bytes precede the clipboard content
+#define CLIPBOARD_HEADER_SIZE 4
 
 #define PAYLOAD_REQUEST_IDR_FRAME     "\x00\x00"
 #define PAYLOAD_LEN_REQUEST_IDR_FRAME 2
@@ -157,6 +168,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 // Initializes the control stream
 int initializeControlStream(void) {
     atomic_store_explicit(&stopping, false, memory_order_relaxed);
+    atomic_store_explicit(&started, false, memory_order_relaxed);
     PltCreateEvent(&idrFrameRequiredEvent);
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
     LbqInitializeLinkedBlockingQueue(&frameFecStatusQueue, 8); // Limits number of frame status reports per periodic ping interval
@@ -884,6 +896,24 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.dsAdaptiveTrigger.left,
                                                   queuedCb->data.dsAdaptiveTrigger.right);
             break;
+        case PTYPE_CLIPBOARD_DATA:
+            // Only the most recent clipboard content matters, so we can skip older entries.
+            while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS && nextCb->packetType == queuedCb->packetType) {
+                // This entry is batchable, so pop it off the queue
+                if (LbqPollQueueElement(&asyncCallbackQueue, (void**)&nextCb) != LBQ_SUCCESS) {
+                    break;
+                }
+
+                // Replace the old entry with the new one
+                free(queuedCb);
+                queuedCb = nextCb;
+            }
+
+            ListenerCallbacks.clipboardData(queuedCb->data.clipboardData.format,
+                                            queuedCb->data.clipboardData.flags,
+                                            (const uint8_t*)(queuedCb + 1),
+                                            queuedCb->data.clipboardData.length);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -900,17 +930,34 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == PTYPE_SET_MOTION_EVENT ||
            packetType == PTYPE_SET_RGB_LED ||
            packetType == PTYPE_HDR_INFO ||
-           packetType == PTYPE_DS_ADAPTIVE_TRIGGERS;
+           packetType == PTYPE_DS_ADAPTIVE_TRIGGERS ||
+           packetType == PTYPE_CLIPBOARD_DATA;
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
     BYTE_BUFFER bb;
     PQUEUED_ASYNC_CALLBACK queuedCb;
+    int clipboardLength = 0;
     int err;
 
     LC_ASSERT(needsAsyncCallback(ctlHdr->type));
 
-    queuedCb = malloc(sizeof(*queuedCb));
+    if (ctlHdr->type == PTYPE_CLIPBOARD_DATA) {
+        // We don't expect clipboard content unless we asked for it
+        if (!StreamConfig.clipboardSync) {
+            return;
+        }
+
+        if (packetLength < (int)(sizeof(*ctlHdr) + CLIPBOARD_HEADER_SIZE)) {
+            Limelog("Discarding runt clipboard packet: %d\n", packetLength);
+            return;
+        }
+
+        // The clipboard content is stored right after the queue entry
+        clipboardLength = packetLength - (int)(sizeof(*ctlHdr) + CLIPBOARD_HEADER_SIZE);
+    }
+
+    queuedCb = malloc(sizeof(*queuedCb) + clipboardLength);
     if (!queuedCb) {
         return;
     }
@@ -953,6 +1000,14 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
 
         BbGetBytes(&bb, queuedCb->data.dsAdaptiveTrigger.left, DS_EFFECT_PAYLOAD_SIZE);
         BbGetBytes(&bb, queuedCb->data.dsAdaptiveTrigger.right, DS_EFFECT_PAYLOAD_SIZE);
+    }
+    else if (ctlHdr->type == PTYPE_CLIPBOARD_DATA) {
+        BbGet8(&bb, &queuedCb->data.clipboardData.format);
+        BbGet8(&bb, &queuedCb->data.clipboardData.flags);
+        BbAdvanceBuffer(&bb, 2);
+
+        queuedCb->data.clipboardData.length = (uint32_t)clipboardLength;
+        BbGetBytes(&bb, (uint8_t*)(queuedCb + 1), clipboardLength);
     }
     else {
         // Unhandled packet type from needsAsyncCallback()
@@ -1446,6 +1501,7 @@ static void requestIdrFrameFunc(void* context) {
 
 // Stops the control stream
 int stopControlStream(void) {
+    atomic_store_explicit(&started, false, memory_order_release);
     atomic_store_explicit(&stopping, true, memory_order_relaxed);
     LbqSignalQueueShutdown(&referenceFrameControlQueue);
     LbqSignalQueueShutdown(&frameFecStatusQueue);
@@ -1493,6 +1549,49 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
     }
 
     return 0;
+}
+
+// Sends the client's clipboard content to the host
+int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsigned int length) {
+    unsigned char* payload;
+    bool sent;
+
+    if (!atomic_load_explicit(&started, memory_order_acquire)) {
+        return -2;
+    }
+
+    // Hosts without this protocol extension would just ignore the message,
+    // but we don't want to hand out the clipboard unless it was negotiated.
+    if (!IS_SUNSHINE() || !StreamConfig.clipboardSync || !(SunshineFeatureFlags & LI_FF_CLIPBOARD)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (length > LI_CLIPBOARD_MAX_LENGTH || (data == NULL && length != 0)) {
+        return -3;
+    }
+
+    payload = malloc(CLIPBOARD_HEADER_SIZE + length);
+    if (payload == NULL) {
+        return -1;
+    }
+
+    payload[0] = format;
+    payload[1] = flags;
+    payload[2] = 0;
+    payload[3] = 0;
+    if (length != 0) {
+        memcpy(&payload[CLIPBOARD_HEADER_SIZE], data, length);
+    }
+
+    sent = sendMessageEnet(PTYPE_CLIPBOARD_DATA,
+                           CLIPBOARD_HEADER_SIZE + length,
+                           payload,
+                           CTRL_CHANNEL_GENERIC,
+                           ENET_PACKET_FLAG_RELIABLE,
+                           false);
+    free(payload);
+
+    return sent ? 0 : -1;
 }
 
 // Called by the input stream to flush queued packets before a batching wait
@@ -1776,6 +1875,8 @@ int startControlStream(void) {
             return err;
         }
     }
+
+    atomic_store_explicit(&started, true, memory_order_release);
 
     return 0;
 }
