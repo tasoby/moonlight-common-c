@@ -534,6 +534,7 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // for the duration of the callback. It is only invoked if clipboardSync was set in
 // the stream configuration and the host supports LI_FF_CLIPBOARD.
 #define LI_CLIPBOARD_FORMAT_TEXT 0x01 // UTF-8 encoded text
+#define LI_CLIPBOARD_FORMAT_PNG  0x02 // PNG encoded image
 #define LI_CLIPBOARD_FLAG_SENSITIVE 0x01 // Content should be kept out of clipboard history
 typedef void(*ConnListenerClipboardData)(uint8_t format, uint8_t flags, const uint8_t* data, uint32_t length);
 
@@ -1084,11 +1085,15 @@ uint32_t LiGetHostFeatureFlags(void);
 // values and flags is a combination of LI_CLIPBOARD_FLAG_* values. The data does
 // not need to be null-terminated. At most LI_CLIPBOARD_MAX_LENGTH bytes can be sent.
 //
+// The content is copied and sent in the background. Large content is sent in
+// several pieces, so it doesn't hold up input. Calling this function again
+// replaces content that has not been completely sent yet.
+//
 // If the host doesn't support clipboard sharing or clipboardSync was not set in
 // the stream configuration, this will return LI_ERR_UNSUPPORTED.
 //
 // This function must not be called concurrently with LiStopConnection().
-#define LI_CLIPBOARD_MAX_LENGTH 65000
+#define LI_CLIPBOARD_MAX_LENGTH (16 * 1024 * 1024)
 int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsigned int length);
 
 // This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
