@@ -7,6 +7,10 @@
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
 #endif
 
+#ifndef MAX
+#define MAX(x, y) ((x) > (y) ? (x) : (y))
+#endif
+
 typedef struct _NVCTL_ENET_PACKET_HEADER_V1 {
     unsigned short type;
 } NVCTL_ENET_PACKET_HEADER_V1, *PNVCTL_ENET_PACKET_HEADER_V1;
@@ -154,6 +158,12 @@ static bool incomingClipboardActive;
 static atomic_bool clipboardSendActive;
 static atomic_bool clipboardReceiveActive;
 
+// Number of clipboard pieces that the host has not acknowledged yet
+static atomic_int clipboardPiecesInTransit;
+
+// Time of the last input from the user (truncated PltGetMillis() value)
+static atomic_uint lastInputTimeMs;
+
 #define CONN_IMMEDIATE_POOR_LOSS_RATE 30
 #define CONN_CONSECUTIVE_POOR_LOSS_RATE 15
 #define CONN_OKAY_LOSS_RATE 5
@@ -182,12 +192,26 @@ static atomic_bool clipboardReceiveActive;
 #define CLIPBOARD_FLAG_CONTINUED 0x04 // This is not the first piece of the content
 #define CLIPBOARD_CHUNK_SIZE 32768
 
-// This many pieces are sent before waiting for the host to acknowledge them.
-// Together they are as large as the amount of data ENet keeps in transit.
-#define CLIPBOARD_BURST_PIECES 2
+// Input is sent on the same connection as the clipboard content and has to wait
+// behind every piece that is on its way to the host. On a slow connection that
+// makes the mouse stutter, so we adapt to what the user is doing:
+//
+// While there is no input, we keep this many full pieces in transit, which is
+// as much as ENet sends before it waits for the host anyway.
+#define CLIPBOARD_IDLE_PIECES_IN_TRANSIT 2
 
-// Wait at most this long for the pieces to be acknowledged before sending the next ones
-#define CLIPBOARD_PACING_TIMEOUT_MS 100
+// While there is input, we send a single piece at a time and choose its size so
+// that it delays input by about this long. The size is found by comparing the
+// time until the host acknowledges a piece with the round trip time.
+#define CLIPBOARD_INPUT_DELAY_MS 30
+#define CLIPBOARD_MIN_PIECE_SIZE 2048
+#define CLIPBOARD_START_PIECE_SIZE 8192
+
+// Input counts as ongoing for this long after the last event
+#define CLIPBOARD_INPUT_ACTIVE_MS 300
+
+// Wait at most this long for pieces to be acknowledged before sending the next one
+#define CLIPBOARD_PACING_TIMEOUT_MS 500
 
 #define PAYLOAD_REQUEST_IDR_FRAME     "\x00\x00"
 #define PAYLOAD_LEN_REQUEST_IDR_FRAME 2
@@ -214,6 +238,8 @@ int initializeControlStream(void) {
     incomingClipboardActive = false;
     atomic_store_explicit(&clipboardSendActive, false, memory_order_relaxed);
     atomic_store_explicit(&clipboardReceiveActive, false, memory_order_relaxed);
+    atomic_store_explicit(&clipboardPiecesInTransit, 0, memory_order_relaxed);
+    atomic_store_explicit(&lastInputTimeMs, 0, memory_order_relaxed);
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
     LbqInitializeLinkedBlockingQueue(&frameFecStatusQueue, 8); // Limits number of frame status reports per periodic ping interval
     LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 30);
@@ -623,6 +649,11 @@ static void enetPacketFreeCb(ENetPacket* packet) {
     }
 }
 
+// ENet frees a reliable packet when the host has acknowledged it
+static void clipboardPacketFreeCb(ENetPacket* packet) {
+    atomic_fetch_sub_explicit(&clipboardPiecesInTransit, 1, memory_order_relaxed);
+}
+
 
 // Must be called with enetMutex held
 static bool isPacketSentWaitingForAck(ENetPacket* packet) {
@@ -777,6 +808,12 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
     if (!packetFreed) {
         enetPacket->userData = NULL;
         enetPacket->freeCallback = NULL;
+
+        // The clipboard thread paces itself by the pieces that are still in transit
+        if (ptype == PTYPE_CLIPBOARD_DATA) {
+            atomic_fetch_add_explicit(&clipboardPiecesInTransit, 1, memory_order_relaxed);
+            enetPacket->freeCallback = clipboardPacketFreeCb;
+        }
     }
 
     PltUnlockMutex(&enetMutex);
@@ -1688,12 +1725,33 @@ int stopControlStream(void) {
 
 // Called by the input stream to send a packet
 int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uint8_t channelId, uint32_t flags, bool moreData) {
+    // The clipboard thread makes room for input while the user is active
+    atomic_store_explicit(&lastInputTimeMs, (unsigned int)PltGetMillis(), memory_order_relaxed);
+
     // Send the input data (no reply expected)
     if (!sendMessageEnet(PTYPE_INPUT_DATA, length, data, channelId, flags, moreData)) {
         return -1;
     }
 
     return 0;
+}
+
+// Waits until at most the given number of clipboard pieces are in transit.
+// Returns the time that it took in milliseconds.
+static unsigned int waitForClipboardPieces(int maxPiecesInTransit) {
+    uint64_t start = PltGetMillis();
+
+    for (;;) {
+        unsigned int elapsed = (unsigned int)(PltGetMillis() - start);
+
+        if (elapsed >= CLIPBOARD_PACING_TIMEOUT_MS ||
+                PltIsThreadInterrupted(&clipboardSendThread) ||
+                atomic_load_explicit(&clipboardPiecesInTransit, memory_order_relaxed) <= maxPiecesInTransit) {
+            return elapsed;
+        }
+
+        PltSleepMs(1);
+    }
 }
 
 // Sends queued clipboard content to the host
@@ -1711,7 +1769,7 @@ static void clipboardSendThreadFunc(void* context) {
         unsigned int offset;
         uint8_t format;
         uint8_t flags;
-        int burst = 0;
+        unsigned int inputPieceSize = CLIPBOARD_START_PIECE_SIZE;
 
         PltWaitForEvent(&clipboardPendingEvent);
         PltClearEvent(&clipboardPendingEvent);
@@ -1730,7 +1788,9 @@ static void clipboardSendThreadFunc(void* context) {
 
         offset = 0;
         while (offset < length && !PltIsThreadInterrupted(&clipboardSendThread)) {
-            unsigned int pieceLength = MIN(length - offset, CLIPBOARD_CHUNK_SIZE);
+            unsigned int sinceInput = (unsigned int)PltGetMillis() - atomic_load_explicit(&lastInputTimeMs, memory_order_relaxed);
+            bool inputActive = sinceInput < CLIPBOARD_INPUT_ACTIVE_MS;
+            unsigned int pieceLength = MIN(length - offset, inputActive ? inputPieceSize : CLIPBOARD_CHUNK_SIZE);
             bool superseded;
 
             payload[0] = format;
@@ -1760,19 +1820,28 @@ static void clipboardSendThreadFunc(void* context) {
                 break;
             }
 
-            if (++burst < CLIPBOARD_BURST_PIECES) {
-                continue;
-            }
-            burst = 0;
+            if (inputActive) {
+                // Send the next piece when this one has arrived, so input only ever
+                // waits behind a single piece. If the piece took much longer than a
+                // round trip, the connection is slow and smaller pieces delay input
+                // less. If it didn't, larger pieces get the content there sooner.
+                unsigned int ackTime = waitForClipboardPieces(0);
+                uint32_t roundTripTime;
 
-            // Input is sent on the same connection and has to wait behind everything
-            // that we queue here. Let the host acknowledge these pieces before we send
-            // the next ones, so input never waits for more than a few pieces.
-            for (int i = 0; i < CLIPBOARD_PACING_TIMEOUT_MS; i++) {
-                if (PltIsThreadInterrupted(&clipboardSendThread) || !isControlDataInTransit()) {
-                    break;
+                if (!LiGetEstimatedRttInfo(&roundTripTime, NULL)) {
+                    roundTripTime = 0;
                 }
-                PltSleepMs(1);
+
+                if (ackTime > roundTripTime + CLIPBOARD_INPUT_DELAY_MS) {
+                    inputPieceSize = MAX(inputPieceSize / 2, CLIPBOARD_MIN_PIECE_SIZE);
+                }
+                else if (ackTime <= roundTripTime + CLIPBOARD_INPUT_DELAY_MS / 2) {
+                    inputPieceSize = MIN(inputPieceSize + inputPieceSize / 4, CLIPBOARD_CHUNK_SIZE);
+                }
+            }
+            else {
+                // Nobody is waiting for input, so keep the connection busy
+                waitForClipboardPieces(CLIPBOARD_IDLE_PIECES_IN_TRANSIT - 1);
             }
 
             // Newer content replaces the content that we're sending

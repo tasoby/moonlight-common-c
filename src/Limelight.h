@@ -533,6 +533,7 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // of LI_CLIPBOARD_FLAG_* values. The data is not null-terminated and is only valid
 // for the duration of the callback. It is only invoked if clipboardSync was set in
 // the stream configuration and the host supports LI_FF_CLIPBOARD.
+#define LI_CLIPBOARD_FORMAT_NONE 0x00 // The host clipboard changed, but its content is not sent (yet)
 #define LI_CLIPBOARD_FORMAT_TEXT 0x01 // UTF-8 encoded text
 #define LI_CLIPBOARD_FORMAT_PNG  0x02 // PNG encoded image
 #define LI_CLIPBOARD_FORMAT_FILES 0x03 // Files and directories (see below)
