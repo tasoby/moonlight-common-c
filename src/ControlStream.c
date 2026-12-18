@@ -148,7 +148,11 @@ static uint8_t pendingClipboardFlags;
 // Clipboard content being received (only used by the control receive thread)
 static uint8_t* incomingClipboardData;
 static unsigned int incomingClipboardLength;
+static unsigned int incomingClipboardCapacity;
 static bool incomingClipboardActive;
+
+static atomic_bool clipboardSendActive;
+static atomic_bool clipboardReceiveActive;
 
 #define CONN_IMMEDIATE_POOR_LOSS_RATE 30
 #define CONN_CONSECUTIVE_POOR_LOSS_RATE 15
@@ -167,6 +171,7 @@ static bool incomingClipboardActive;
 #define PTYPE_SET_RGB_LED           0x5502 // Sunshine protocol extension
 #define PTYPE_DS_ADAPTIVE_TRIGGERS  0x5503 // Sunshine protocol extension
 #define PTYPE_CLIPBOARD_DATA        0x5C00 // Protocol extension of this fork (both directions)
+#define PTYPE_CLIPBOARD_REQUEST     0x5C01 // Protocol extension of this fork (client to host)
 
 // Format (1 byte), flags (1 byte) and 2 reserved bytes precede the clipboard content
 #define CLIPBOARD_HEADER_SIZE 4
@@ -177,7 +182,11 @@ static bool incomingClipboardActive;
 #define CLIPBOARD_FLAG_CONTINUED 0x04 // This is not the first piece of the content
 #define CLIPBOARD_CHUNK_SIZE 32768
 
-// Wait at most this long for a piece to be acknowledged before sending the next one
+// This many pieces are sent before waiting for the host to acknowledge them.
+// Together they are as large as the amount of data ENet keeps in transit.
+#define CLIPBOARD_BURST_PIECES 2
+
+// Wait at most this long for the pieces to be acknowledged before sending the next ones
 #define CLIPBOARD_PACING_TIMEOUT_MS 100
 
 #define PAYLOAD_REQUEST_IDR_FRAME     "\x00\x00"
@@ -201,7 +210,10 @@ int initializeControlStream(void) {
     pendingClipboardData = NULL;
     incomingClipboardData = NULL;
     incomingClipboardLength = 0;
+    incomingClipboardCapacity = 0;
     incomingClipboardActive = false;
+    atomic_store_explicit(&clipboardSendActive, false, memory_order_relaxed);
+    atomic_store_explicit(&clipboardReceiveActive, false, memory_order_relaxed);
     LbqInitializeLinkedBlockingQueue(&referenceFrameControlQueue, 20);
     LbqInitializeLinkedBlockingQueue(&frameFecStatusQueue, 8); // Limits number of frame status reports per periodic ping interval
     LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 30);
@@ -1039,7 +1051,7 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
 
 // Collects the pieces of clipboard content from the host and queues
 // the client callback when the content is complete.
-static void processClipboardData(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
+static void processClipboardPiece(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
     BYTE_BUFFER bb;
     PQUEUED_ASYNC_CALLBACK queuedCb;
     uint8_t format;
@@ -1081,8 +1093,19 @@ static void processClipboardData(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packet
         return;
     }
 
-    if (pieceLength != 0) {
-        uint8_t* newData = realloc(incomingClipboardData, incomingClipboardLength + pieceLength);
+    if (incomingClipboardLength + pieceLength > incomingClipboardCapacity) {
+        // Grow in large steps, because large content arrives in thousands of pieces
+        unsigned int newCapacity = incomingClipboardCapacity * 2;
+        uint8_t* newData;
+
+        if (newCapacity < incomingClipboardLength + pieceLength) {
+            newCapacity = incomingClipboardLength + pieceLength;
+        }
+        if (newCapacity > LI_CLIPBOARD_MAX_LENGTH) {
+            newCapacity = LI_CLIPBOARD_MAX_LENGTH;
+        }
+
+        newData = realloc(incomingClipboardData, newCapacity);
         if (newData == NULL) {
             incomingClipboardLength = 0;
             incomingClipboardActive = false;
@@ -1090,6 +1113,10 @@ static void processClipboardData(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packet
         }
 
         incomingClipboardData = newData;
+        incomingClipboardCapacity = newCapacity;
+    }
+
+    if (pieceLength != 0) {
         BbGetBytes(&bb, &incomingClipboardData[incomingClipboardLength], (int)pieceLength);
         incomingClipboardLength += pieceLength;
     }
@@ -1119,7 +1146,15 @@ static void processClipboardData(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packet
     free(incomingClipboardData);
     incomingClipboardData = NULL;
     incomingClipboardLength = 0;
+    incomingClipboardCapacity = 0;
     incomingClipboardActive = false;
+}
+
+static void processClipboardData(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
+    processClipboardPiece(ctlHdr, packetLength);
+
+    // We're in the middle of receiving content if we're still waiting for more pieces
+    atomic_store_explicit(&clipboardReceiveActive, incomingClipboardActive, memory_order_relaxed);
 }
 
 static void controlReceiveThreadFunc(void* context) {
@@ -1676,6 +1711,7 @@ static void clipboardSendThreadFunc(void* context) {
         unsigned int offset;
         uint8_t format;
         uint8_t flags;
+        int burst = 0;
 
         PltWaitForEvent(&clipboardPendingEvent);
         PltClearEvent(&clipboardPendingEvent);
@@ -1724,9 +1760,14 @@ static void clipboardSendThreadFunc(void* context) {
                 break;
             }
 
+            if (++burst < CLIPBOARD_BURST_PIECES) {
+                continue;
+            }
+            burst = 0;
+
             // Input is sent on the same connection and has to wait behind everything
-            // that we queue here. Let the host acknowledge this piece before we send
-            // the next one, so input never waits for more than a single piece.
+            // that we queue here. Let the host acknowledge these pieces before we send
+            // the next ones, so input never waits for more than a few pieces.
             for (int i = 0; i < CLIPBOARD_PACING_TIMEOUT_MS; i++) {
                 if (PltIsThreadInterrupted(&clipboardSendThread) || !isControlDataInTransit()) {
                     break;
@@ -1744,6 +1785,13 @@ static void clipboardSendThreadFunc(void* context) {
         }
 
         free(data);
+
+        // We're done unless newer content was queued in the meantime
+        PltLockMutex(&clipboardMutex);
+        if (pendingClipboardData == NULL) {
+            atomic_store_explicit(&clipboardSendActive, false, memory_order_relaxed);
+        }
+        PltUnlockMutex(&clipboardMutex);
     }
 
     free(payload);
@@ -1788,11 +1836,35 @@ int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsi
     pendingClipboardLength = length;
     pendingClipboardFormat = format;
     pendingClipboardFlags = flags & LI_CLIPBOARD_FLAG_SENSITIVE;
+    atomic_store_explicit(&clipboardSendActive, true, memory_order_relaxed);
     PltUnlockMutex(&clipboardMutex);
 
     PltSetEvent(&clipboardPendingEvent);
 
     return 0;
+}
+
+// Asks the host for the clipboard content that it is holding back
+int LiRequestClipboardData(void) {
+    if (!atomic_load_explicit(&started, memory_order_acquire)) {
+        return -2;
+    }
+
+    if (!IS_SUNSHINE() || !StreamConfig.clipboardSync || !(SunshineFeatureFlags & LI_FF_CLIPBOARD)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    // This is a separate message, so it can be sent while content is on its way to the host
+    if (!sendMessageEnet(PTYPE_CLIPBOARD_REQUEST, 0, "", CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false)) {
+        return -1;
+    }
+
+    return 0;
+}
+
+bool LiIsClipboardTransferActive(void) {
+    return atomic_load_explicit(&clipboardSendActive, memory_order_relaxed) ||
+           atomic_load_explicit(&clipboardReceiveActive, memory_order_relaxed);
 }
 
 // Called by the input stream to flush queued packets before a batching wait

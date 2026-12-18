@@ -535,6 +535,7 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // the stream configuration and the host supports LI_FF_CLIPBOARD.
 #define LI_CLIPBOARD_FORMAT_TEXT 0x01 // UTF-8 encoded text
 #define LI_CLIPBOARD_FORMAT_PNG  0x02 // PNG encoded image
+#define LI_CLIPBOARD_FORMAT_FILES 0x03 // Files and directories (see below)
 #define LI_CLIPBOARD_FLAG_SENSITIVE 0x01 // Content should be kept out of clipboard history
 typedef void(*ConnListenerClipboardData)(uint8_t format, uint8_t flags, const uint8_t* data, uint32_t length);
 
@@ -1093,8 +1094,34 @@ uint32_t LiGetHostFeatureFlags(void);
 // the stream configuration, this will return LI_ERR_UNSUPPORTED.
 //
 // This function must not be called concurrently with LiStopConnection().
-#define LI_CLIPBOARD_MAX_LENGTH (16 * 1024 * 1024)
+#define LI_CLIPBOARD_MAX_LENGTH (100 * 1024 * 1024)
 int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsigned int length);
+
+// LI_CLIPBOARD_FORMAT_FILES content is a sequence of entries. Each entry starts
+// with this header (all fields little-endian), followed by the path and, for
+// files, by the content of the file. The path is UTF-8 encoded, relative and
+// uses '/' as separator. Directories come before the entries they contain.
+#define LI_CLIPBOARD_ENTRY_FILE      0x01
+#define LI_CLIPBOARD_ENTRY_DIRECTORY 0x02
+
+#pragma pack(push, 1)
+typedef struct _LI_CLIPBOARD_FILE_ENTRY {
+    uint8_t type; // LI_CLIPBOARD_ENTRY_*
+    uint8_t reserved;
+    uint16_t pathLength; // In bytes
+    uint64_t size; // Size of the file content (0 for directories)
+    int64_t modifiedTime; // Seconds since the Unix epoch
+} LI_CLIPBOARD_FILE_ENTRY, *PLI_CLIPBOARD_FILE_ENTRY;
+#pragma pack(pop)
+
+// The host only sends small clipboard content right away. Larger content is held
+// back until the client asks for it with this function, so it is not transferred
+// if the user never leaves the stream. Call it when the stream loses focus.
+int LiRequestClipboardData(void);
+
+// This function returns true while clipboard content is being sent to the host
+// or received from it.
+bool LiIsClipboardTransferActive(void);
 
 // This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
 char* LiGeneratePairingPin(void);
