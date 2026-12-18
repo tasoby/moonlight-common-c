@@ -538,6 +538,7 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 #define LI_CLIPBOARD_FORMAT_PNG  0x02 // PNG encoded image
 #define LI_CLIPBOARD_FORMAT_FILES 0x03 // Files and directories (see below)
 #define LI_CLIPBOARD_FLAG_SENSITIVE 0x01 // Content should be kept out of clipboard history
+#define LI_CLIPBOARD_FLAG_PASTE     0x08 // The host pastes the content after placing it on its clipboard (client to host only)
 typedef void(*ConnListenerClipboardData)(uint8_t format, uint8_t flags, const uint8_t* data, uint32_t length);
 
 typedef struct _CONNECTION_LISTENER_CALLBACKS {

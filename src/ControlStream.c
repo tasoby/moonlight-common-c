@@ -1904,7 +1904,7 @@ int LiSendClipboardData(uint8_t format, uint8_t flags, const uint8_t* data, unsi
     pendingClipboardData = copy;
     pendingClipboardLength = length;
     pendingClipboardFormat = format;
-    pendingClipboardFlags = flags & LI_CLIPBOARD_FLAG_SENSITIVE;
+    pendingClipboardFlags = flags & (LI_CLIPBOARD_FLAG_SENSITIVE | LI_CLIPBOARD_FLAG_PASTE);
     atomic_store_explicit(&clipboardSendActive, true, memory_order_relaxed);
     PltUnlockMutex(&clipboardMutex);
 
